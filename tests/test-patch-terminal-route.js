@@ -229,6 +229,19 @@ try {
   assert.match(run(chunkedPath).stderr, /integrity mismatch/);
   assert.deepStrictEqual(fs.readFileSync(chunkedPath), corrupt);
 
+  const webviewPath = path.join(work, "webview.asar");
+  makeAsar(asarPath, { ".vite/build/main-test.js": Buffer.from("const main = true;") });
+  makeAsar(webviewPath, chunks);
+  const mainArchive = fs.readFileSync(asarPath);
+  result = run("--check", asarPath);
+  assert.strictEqual(result.status, 0, result.stderr);
+  assert.match(result.stdout, /would patch 2 bundles/);
+  assert.deepStrictEqual(fs.readFileSync(webviewPath), original);
+  result = run(asarPath);
+  assert.strictEqual(result.status, 0, result.stderr);
+  assert.deepStrictEqual(fs.readFileSync(asarPath), mainArchive);
+  assert.deepStrictEqual(fs.readFileSync(webviewPath), patchedArchive);
+
   console.log("patch-terminal-route: legacy and rspack behavior, integrity, idempotence and drift checks passed");
 } finally {
   fs.rmSync(work, { force: true, recursive: true });

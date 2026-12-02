@@ -9,6 +9,7 @@
 // the same byte length; validate all changes before writing anything to ASAR.
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const path = require("node:path");
 const IDENT = "[A-Za-z_$][\\w$]*";
 const MEMBER = `${IDENT}(?:\\.${IDENT})?`;
 const CALL = `(?:${IDENT}|\\(0,${IDENT}\\.${IDENT}\\))`;
@@ -223,7 +224,25 @@ function read(fd, length, position) {
   return bytes;
 }
 
-function readEntry(fd, { entry, path }, dataOffset) {
+function openArchive(filename, mode) {
+  const fd = fs.openSync(filename, mode === "write" ? "r+" : "r");
+  try {
+    const prelude = read(fd, 16, 0);
+    const headerSize = prelude.readUInt32LE(12);
+    const dataOffset = 8 + prelude.readUInt32LE(4);
+    if (prelude.readUInt32LE(0) !== 4 || headerSize === 0 ||
+        headerSize > 64 << 20 || dataOffset < 16 + headerSize) fail("unsupported ASAR header");
+    const header = JSON.parse(read(fd, headerSize, 16).toString("utf8"));
+    const archive = { fd, header, headerSize, dataOffset };
+    archive.files = walk(header).map(file => ({ ...file, archive }));
+    return archive;
+  } catch (error) {
+    fs.closeSync(fd);
+    throw error;
+  }
+}
+
+function readEntry({ entry, path, archive: { fd, dataOffset } }) {
   const position = dataOffset + Number(entry.offset);
   if (entry.unpacked || entry.offset == null || !Number.isSafeInteger(position) ||
       position < dataOffset || !Number.isSafeInteger(entry.size) || entry.size <= 0) {
@@ -236,11 +255,11 @@ function hash(bytes) {
   return crypto.createHash("sha256").update(bytes).digest("hex");
 }
 
-function rspackTargets(fd, files, dataOffset) {
+function rspackTargets(files) {
   const owners = { catalog: [], sharedCatalog: [], bridge: [], settings: [], sharedSettings: [], visibility: [] };
   const sharedCatalog = new RegExp(CATALOG_BINDINGS);
   for (const file of files.filter(file => /^webview\/assets\/async\/\d+\.[a-f\d]+\.js$/.test(file.path))) {
-    const source = readEntry(fd, file, dataOffset).original.toString("utf8");
+    const source = readEntry(file).original.toString("utf8");
     if (sharedCatalog.test(source)) {
       owners.sharedCatalog.push(file);
     } else if (source.includes('"4114442250"') || source.includes(NAV_MARKER)) {
@@ -278,15 +297,16 @@ function run() {
   if (!["write", "--check", "--verify"].includes(mode) || args.length !== 1) {
     fail("usage: patch-remote-control.js [--check|--verify] APP.ASAR");
   }
-  const fd = fs.openSync(args[0], mode === "write" ? "r+" : "r");
+  const app = openArchive(args[0], mode);
+  let renderer = app;
   try {
-    const prelude = read(fd, 16, 0);
-    const headerSize = prelude.readUInt32LE(12);
-    const dataOffset = 8 + prelude.readUInt32LE(4);
-    if (prelude.readUInt32LE(0) !== 4 || headerSize === 0 ||
-        headerSize > 64 << 20 || dataOffset < 16 + headerSize) fail("unsupported ASAR header");
-    const header = JSON.parse(read(fd, headerSize, 16).toString("utf8"));
-    const files = walk(header);
+    // Since 26.1123, the renderer lives in webview.asar beside app.asar.
+    const webviewPath = path.join(path.dirname(args[0]), "webview.asar");
+    if (fs.lstatSync(webviewPath, { throwIfNoEntry: false })?.isFile()) {
+      renderer = openArchive(webviewPath, mode);
+    }
+    const archives = renderer === app ? [app] : [app, renderer];
+    const files = renderer.files;
     const targets = [
       // 26.1027 replaced the Vite main bundle with rspack bootstrap chunks.
       // Resolve the one device-key owner, not a particular chunk number/hash.
@@ -298,7 +318,7 @@ function run() {
       files.some(file => /^webview\/assets\/async\/\d+\.[a-f\d]+\.js$/.test(file.path));
     let splitVisibility, splitBridge;
     if (rspack) {
-      targets.splice(1, 2, ...rspackTargets(fd, files, dataOffset));
+      targets.splice(1, 2, ...rspackTargets(files));
     } else {
       const visibilityPattern = /^webview\/assets\/remote-control-connections-visibility-[^/]+\.js$/;
       const visibility = files.filter(file => visibilityPattern.test(file.path));
@@ -307,18 +327,19 @@ function run() {
       if (splitVisibility) targets.push(["visibility", visibilityPattern]);
       const bridgePattern = /^webview\/assets\/app-runtime-[^/]+\.js$/;
       const bridgeOwners = files.filter(file => targets[1][1].test(file.path) || bridgePattern.test(file.path))
-        .filter(file => readEntry(fd, file, dataOffset).original.includes("[remote-connections/gate-bridge]"));
+        .filter(file => readEntry(file).original.includes("[remote-connections/gate-bridge]"));
       if (bridgeOwners.length !== 1) fail("expected exactly one remote catalog bridge owner");
       splitBridge = bridgePattern.test(bridgeOwners[0].path);
       if (splitBridge) targets.push(["bridge", bridgePattern]);
     }
     const selected = new Map();
     for (const [kind, pattern] of targets) {
-      let matches = files.filter(file => pattern.test(file.path));
+      const candidates = kind === "main" ? app.files : files;
+      let matches = candidates.filter(file => pattern.test(file.path));
       if (kind === "main") {
         matches = matches.filter(file =>
           /([`"])(?:remote-control-device-key\.node|flatpak-device-key\.cjs)\1/.test(
-            readEntry(fd, file, dataOffset).original.toString("utf8")));
+            readEntry(file).original.toString("utf8")));
       }
       if (matches.length !== 1) fail(`expected one ${kind} bundle, found ${matches.length}`);
       const [file] = matches;
@@ -327,8 +348,8 @@ function run() {
     }
     const writes = [];
     for (const [file, kinds] of selected) {
-      const { entry, path } = file;
-      const { original, position } = readEntry(fd, file, dataOffset);
+      const { entry, path, archive } = file;
+      const { original, position } = readEntry(file);
       let source = original.toString("utf8");
       for (const kind of kinds) source = patchSource(kind, source, { splitVisibility, splitBridge });
       const contents = Buffer.from(source);
@@ -351,19 +372,28 @@ function run() {
       for (let offset = 0; offset < contents.length; offset += integrity.blockSize) {
         integrity.blocks.push(hash(contents.subarray(offset, offset + integrity.blockSize)));
       }
-      writes.push({ contents, position, path });
+      writes.push({ contents, position, archive });
     }
-    const updatedHeader = Buffer.from(JSON.stringify(header));
-    if (updatedHeader.length !== headerSize) fail("integrity update changed header length");
+    const headers = archives.map(archive => {
+      const bytes = Buffer.from(JSON.stringify(archive.header));
+      if (bytes.length !== archive.headerSize) fail("integrity update changed header length");
+      return { archive, bytes };
+    });
     if (mode === "--verify" && writes.length) fail("outbound remote control is not fully patched");
     if (mode === "write" && writes.length) {
-      for (const { contents, position } of writes) fs.writeSync(fd, contents, 0, contents.length, position);
-      fs.writeSync(fd, updatedHeader, 0, updatedHeader.length, 16);
-      fs.fsyncSync(fd);
+      for (const { contents, position, archive } of writes) {
+        fs.writeSync(archive.fd, contents, 0, contents.length, position);
+      }
+      for (const { archive, bytes } of headers) {
+        if (!writes.some(write => write.archive === archive)) continue;
+        fs.writeSync(archive.fd, bytes, 0, bytes.length, 16);
+        fs.fsyncSync(archive.fd);
+      }
     }
     console.log(`patch-remote-control: ${writes.length ? mode === "--check" ? "would patch" : "patched" : "already patched"} (${writes.length} bundles)`);
   } finally {
-    fs.closeSync(fd);
+    if (renderer !== app) fs.closeSync(renderer.fd);
+    fs.closeSync(app.fd);
   }
 }
 

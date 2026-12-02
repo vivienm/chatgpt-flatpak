@@ -13,6 +13,7 @@
 
 const crypto = require("crypto");
 const fs = require("fs");
+const path = require("node:path");
 
 // 26.1029 uses SWC double quotes and duplicates the resolver in async chunks.
 const shapes = ["`", '"'].map(quote => {
@@ -72,11 +73,15 @@ function validateIntegrity(file, contents) {
 
 const args = process.argv.slice(2);
 const checkOnly = args[0] === "--check";
-const asarPath = args[checkOnly ? 1 : 0];
-if (!asarPath || args.length !== (checkOnly ? 2 : 1)) {
+const appAsarPath = args[checkOnly ? 1 : 0];
+if (!appAsarPath || args.length !== (checkOnly ? 2 : 1)) {
   die("usage: patch-terminal-route.js [--check] APP.ASAR");
 }
 
+// Since 26.1123, Electron prefers the renderer in the sibling webview.asar.
+const webviewAsarPath = path.join(path.dirname(appAsarPath), "webview.asar");
+const asarPath = fs.lstatSync(webviewAsarPath, { throwIfNoEntry: false })?.isFile()
+  ? webviewAsarPath : appAsarPath;
 const fd = fs.openSync(asarPath, checkOnly ? "r" : "r+");
 try {
   const prelude = Buffer.alloc(16);

@@ -584,3 +584,50 @@ test("rspack rejects drift in a shared catalog copy or settings import before wr
     fs.rmSync(root, { force: true, recursive: true });
   }
 });
+
+test("rspack validates and patches main and renderer in separate archives", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "remote-split-asar-"));
+  const app = path.join(root, "app.asar");
+  const webview = path.join(root, "webview.asar");
+  const sources = Object.entries(sharedCatalogFixture);
+  const main = Object.fromEntries(sources.filter(([name]) => !name.startsWith("webview/")));
+  const renderer = Object.fromEntries(sources.filter(([name]) => name.startsWith("webview/")));
+  try {
+    makeAsar(app, main);
+    makeAsar(webview, renderer);
+    const originalApp = fs.readFileSync(app);
+    const originalWebview = fs.readFileSync(webview);
+    const check = run("--check", app);
+    assert.equal(check.status, 0, check.stderr);
+    assert.notEqual(run("--verify", app).status, 0);
+    assert.deepEqual(fs.readFileSync(app), originalApp);
+    assert.deepEqual(fs.readFileSync(webview), originalWebview);
+
+    makeAsar(webview, renderer, header => {
+      const entries = header.files.webview.files.assets.files.async.files;
+      entries[path.basename(asyncCatalog)].integrity.hash = "0".repeat(64);
+    });
+    const broken = fs.readFileSync(webview);
+    const rejected = run(app);
+    assert.notEqual(rejected.status, 0);
+    assert.match(rejected.stderr, /integrity mismatch/);
+    assert.deepEqual(fs.readFileSync(app), originalApp);
+    assert.deepEqual(fs.readFileSync(webview), broken);
+    fs.writeFileSync(webview, originalWebview);
+
+    const result = run(app);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(readAsar(app)[rspackMainPath].text, /flatpak-device-key\.cjs/);
+    assert.match(readAsar(webview)[asyncCatalog].text, /!0\/\*fn\*\//);
+    const patchedApp = fs.readFileSync(app);
+    const patchedWebview = fs.readFileSync(webview);
+    assert.equal(patchedApp.length, originalApp.length);
+    assert.equal(patchedWebview.length, originalWebview.length);
+    assert.equal(run("--verify", app).status, 0);
+    assert.equal(run(app).status, 0);
+    assert.deepEqual(fs.readFileSync(app), patchedApp);
+    assert.deepEqual(fs.readFileSync(webview), patchedWebview);
+  } finally {
+    fs.rmSync(root, { force: true, recursive: true });
+  }
+});
