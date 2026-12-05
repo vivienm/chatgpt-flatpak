@@ -77,7 +77,28 @@ function patchCatalogState(source) {
     NAV_MARKER, 1, "catalog navigation state gate");
 }
 
-function settingsGateOwners(source, sharedSettings) {
+function catalogSettingsExport(source) {
+  // 26.1201 inlines the hidden-tab ID in the shared catalog's exports.
+  const factory = new RegExp(
+    `[,{](${IDENT})(?::\\(function)?\\(${IDENT},${IDENT},${IDENT}\\)\\{var [^;{}]+;${CATALOG_BINDINGS}`);
+  const match = factory.exec(source);
+  if (!match) return;
+  const start = match.index + match[0].length;
+  const end = source.indexOf("enabledRemoteHostIdSet:", start);
+  if (end < 0 || end - start > 2000) return;
+  const owner = source.slice(start, end);
+  const exported = [...owner.matchAll(new RegExp(
+    `\\.d\\(${IDENT},\\{\\},\\{${IDENT}:function\\(\\)\\{return${CALL}\\(${IDENT}\\)\\},(${IDENT}):"782640499",`, "g"))];
+  if (exported.length === 1) return [match[1], exported[0][1]];
+}
+
+function settingsGateOwners(source, sharedSettings, settingsExport) {
+  if (settingsExport) {
+    const [id, key] = settingsExport.map(escapeRegex);
+    const imports = [...source.matchAll(new RegExp(`(${IDENT})=${IDENT}\\("${id}"\\)`, "g"))];
+    return imports.flatMap(([, alias]) => [...source.matchAll(new RegExp(
+      `(${IDENT})=${CALL}\\(${escapeRegex(alias)}\\.${key}\\)`, "g"))]);
+  }
   if (!sharedSettings) {
     return [...source.matchAll(new RegExp(`(${IDENT})=${CALL}\\(([\`\"])782640499\\2\\)`, "g"))];
   }
@@ -111,7 +132,7 @@ function validateVisibility(source) {
   }
 }
 
-function patchSource(kind, source, { splitVisibility, splitBridge }) {
+function patchSource(kind, source, { splitVisibility, splitBridge, settingsExport }) {
   if (kind === "main") {
     // Keep the wrapper's signedPayloadBase64 and canonical payload validation.
     if (!source.includes("Remote control device keys require resourcesPath") &&
@@ -172,12 +193,18 @@ function patchSource(kind, source, { splitVisibility, splitBridge }) {
     const next = source.indexOf("function ", index);
     const end = next === -1 ? source.length : next;
     const owner = source.slice(start, end);
+    const serviceCall = `\\.setRemoteControlEnabled\\(\\{enabled:${IDENT},oneToOnePairingInAppEnabled:${IDENT}\\}\\)`;
+    const inlineCall = new RegExp(`${IDENT}\\|\\|(?:(${IDENT})==null\\|\\|\\1|null==(${IDENT})\\|\\|\\2)${serviceCall}`);
+    // 26.1201 checks loading and service availability before starting a retry loop.
+    const retryCall = new RegExp(
+      `(${IDENT})=${MEMBER}\\.remoteConnections;if\\(${IDENT}\\|\\|null==\\1\\)return;` +
+      `let ${IDENT}=new AbortController,${IDENT}=\\[[^\\]{};]*\\],(${IDENT})=\\(\\)=>\\{` +
+      `window\\.clearTimeout\\(${IDENT}\\),window\\.removeEventListener\\("focus",\\2\\),\\1${serviceCall}`);
     if (source.split(marker).length !== 2 || start < 0 || owner.length > 6000 ||
         !/^function [A-Za-z_$][\w$]*\(\)\{/.test(owner) ||
         owner.split(".remoteConnections").length !== 2 ||
         owner.split(".setRemoteControlEnabled(").length !== 2 ||
-        !new RegExp(`${IDENT}\\|\\|(?:(${IDENT})==null\\|\\|\\1|null==(${IDENT})\\|\\|\\2)` +
-          `\\.setRemoteControlEnabled\\(\\{enabled:${IDENT},oneToOnePairingInAppEnabled:${IDENT}\\}\\)`).test(owner)) {
+        !(inlineCall.test(owner) || retryCall.test(owner))) {
       fail("remote catalog service bridge contract changed");
     }
     return source.slice(0, start) + gate(owner, "1042620455", REMOTE_MARKER, 1) + source.slice(end);
@@ -191,7 +218,7 @@ function patchSource(kind, source, { splitVisibility, splitBridge }) {
   if (splitVisibility && !source.includes(`from"./${splitVisibility}"`)) {
     fail("settings no longer imports the remote-control visibility bundle");
   }
-  const owners = settingsGateOwners(source, kind === "sharedSettings");
+  const owners = settingsGateOwners(source, kind === "sharedSettings", settingsExport);
   if (owners.length !== 1) fail("outbound tab gate owner changed");
   const owner = escapeRegex(owners[0][1]);
   const pattern = new RegExp(`(${IDENT}=)!(?:${owner}|0) *(?=,${IDENT}=(?:${IDENT}==null|null==${IDENT}))`, "g");
@@ -258,10 +285,12 @@ function hash(bytes) {
 function rspackTargets(files) {
   const owners = { catalog: [], sharedCatalog: [], bridge: [], settings: [], sharedSettings: [], visibility: [] };
   const sharedCatalog = new RegExp(CATALOG_BINDINGS);
+  const catalogExports = [];
   for (const file of files.filter(file => /^webview\/assets\/async\/\d+\.[a-f\d]+\.js$/.test(file.path))) {
     const source = readEntry(file).original.toString("utf8");
     if (sharedCatalog.test(source)) {
       owners.sharedCatalog.push(file);
+      catalogExports.push(catalogSettingsExport(source));
     } else if (source.includes('"4114442250"') || source.includes(NAV_MARKER)) {
       owners.catalog.push(file);
     }
@@ -276,6 +305,10 @@ function rspackTargets(files) {
     if (owners[kind].length !== 1) fail(`expected one rspack ${kind} bundle, found ${owners[kind].length}`);
   }
   if (owners.visibility.length === 0) fail("remote-control visibility bundles missing");
+  const settingsExport = catalogExports.find(Boolean);
+  if (settingsExport && catalogExports.some(entry => entry?.join(".") !== settingsExport.join("."))) {
+    fail("shared catalog settings exports disagree");
+  }
   const roles = [
     [splitCatalog ? "catalogState" : "catalog", owners.catalog],
     ["sharedCatalog", owners.sharedCatalog],
@@ -287,8 +320,9 @@ function rspackTargets(files) {
     const paths = roles.flatMap(([, files]) => files.map(file => file.path));
     if (new Set(paths).size !== paths.length) fail("overlapping rspack remote-control owners");
   }
-  return roles.flatMap(([kind, matches]) =>
+  const targets = roles.flatMap(([kind, matches]) =>
     matches.map(file => [kind, { test: path => path === file.path }]));
+  return { targets, settingsExport };
 }
 
 function run() {
@@ -316,9 +350,11 @@ function run() {
     ];
     const rspack = !files.some(file => targets[1][1].test(file.path)) &&
       files.some(file => /^webview\/assets\/async\/\d+\.[a-f\d]+\.js$/.test(file.path));
-    let splitVisibility, splitBridge;
+    let splitVisibility, splitBridge, settingsExport;
     if (rspack) {
-      targets.splice(1, 2, ...rspackTargets(files));
+      const { targets: rendererTargets, settingsExport: exported } = rspackTargets(files);
+      settingsExport = exported;
+      targets.splice(1, 2, ...rendererTargets);
     } else {
       const visibilityPattern = /^webview\/assets\/remote-control-connections-visibility-[^/]+\.js$/;
       const visibility = files.filter(file => visibilityPattern.test(file.path));
@@ -351,7 +387,7 @@ function run() {
       const { entry, path, archive } = file;
       const { original, position } = readEntry(file);
       let source = original.toString("utf8");
-      for (const kind of kinds) source = patchSource(kind, source, { splitVisibility, splitBridge });
+      for (const kind of kinds) source = patchSource(kind, source, { splitVisibility, splitBridge, settingsExport });
       const contents = Buffer.from(source);
       if (contents.length !== original.length) fail(`rewrite changed size: ${path}`);
       const integrity = entry.integrity;
