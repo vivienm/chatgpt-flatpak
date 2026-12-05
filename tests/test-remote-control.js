@@ -585,6 +585,68 @@ test("rspack rejects drift in a shared catalog copy or settings import before wr
   }
 });
 
+const retryEffect = 'n=()=>{let e,t=B.appServices.remoteConnections;if(r||null==t)return;' +
+  'let c=new AbortController,d=[10,20],i=()=>{window.clearTimeout(e),window.removeEventListener("focus",i),' +
+  't.setRemoteControlEnabled({enabled:l,oneToOnePairingInAppEnabled:o}).catch(e=>{' +
+  'window.addEventListener("focus",i,{once:!0,signal:c.signal});log("[remote-connections/gate-bridge] sync_failed",e)})};' +
+  'return i(),()=>{window.clearTimeout(e),c.abort()}}';
+const retryBridge = asyncSources[asyncBridge].replace(/n=\(\)=>\{.*?(?=,a=\[r,o,l\])/, retryEffect);
+const catalogFactory = '(e,t,n){var dep=n("dep");' +
+  sharedCatalogSource.slice(0, sharedCatalogSource.indexOf("function catalog")) +
+  'n.d(t,{},{settingsHook:function(){return(0,rollout.check)(flag)},K0:"782640499",' +
+  'catalog:function(){return{enabledRemoteHostIdSet:new Set()}}})}';
+const externalSettings = 'const component={RemoteConnectionsSettings:()=>settings()};' +
+  'const search=load("catalog"),other=load("other"),unrelated=(0,rollout.check)(other.K0);' +
+  'const settingsCatalog=load("catalog");' +
+  asyncSources[asyncSettings].replace('(0,rollout.check)("782640499")', "(0,rollout.check)(settingsCatalog.K0)");
+const catalogExportFixture = {
+  ...asyncSources,
+  [asyncBridge]: retryBridge,
+  [asyncCatalog]: 'const modules={catalog' + catalogFactory + '};',
+  [catalogCopyPath]: 'const modules={catalog:(function' + catalogFactory + ')};' + visibilitySource,
+  [catalogStatePath]: catalogStateSource,
+  [asyncSettings]: externalSettings,
+};
+
+test("rspack patches the retry bridge and resolves the settings gate from the shared catalog", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "remote-catalog-export-"));
+  const archive = path.join(root, "app.asar");
+  try {
+    makeAsar(archive, catalogExportFixture);
+    const result = run(archive);
+    assert.equal(result.status, 0, result.stderr);
+    const after = readAsar(archive);
+    const gateCall = 's("1042620455")';
+    const patchedBridge = retryBridge.replace(gateCall, "!0/*fp-rc*/".padEnd(gateCall.length));
+    assert.equal(after[asyncBridge].text, patchedBridge);
+    assert.equal(after[asyncSettings].text, externalSettings.replace("K=!p", "K=!0").replace("Re=G&&!0", "Re=G&&!1"));
+    for (const name of [asyncCatalog, catalogCopyPath]) {
+      assert.match(after[name].text, /K0:"782640499"/);
+    }
+    const patched = fs.readFileSync(archive);
+    assert.equal(run("--verify", archive).status, 0);
+    assert.equal(run(archive).status, 0);
+    assert.deepEqual(fs.readFileSync(archive), patched);
+
+    for (const [name, from, to] of [
+      [asyncBridge, "r||null==t", "null==t"],
+      [asyncBridge, "t.setRemoteControlEnabled", "e.setRemoteControlEnabled"],
+      [asyncBridge, "oneToOnePairingInAppEnabled:o", "oneToOnePairingInAppEnabled:!0"],
+      [catalogCopyPath, 'K0:"782640499"', 'K1:"782640499"'],
+      [asyncSettings, 'settingsCatalog=load("catalog")', 'settingsCatalog=load("other")'],
+    ]) {
+      const source = catalogExportFixture[name].replace(from, to);
+      assert.notEqual(source, catalogExportFixture[name]);
+      makeAsar(archive, { ...catalogExportFixture, [name]: source });
+      const original = fs.readFileSync(archive);
+      assert.notEqual(run(archive).status, 0);
+      assert.deepEqual(fs.readFileSync(archive), original);
+    }
+  } finally {
+    fs.rmSync(root, { force: true, recursive: true });
+  }
+});
+
 test("rspack validates and patches main and renderer in separate archives", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "remote-split-asar-"));
   const app = path.join(root, "app.asar");
