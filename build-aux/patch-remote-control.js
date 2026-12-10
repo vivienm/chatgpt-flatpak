@@ -14,8 +14,11 @@ const IDENT = "[A-Za-z_$][\\w$]*";
 const MEMBER = `${IDENT}(?:\\.${IDENT})?`;
 const CALL = `(?:${IDENT}|\\(0,${IDENT}\\.${IDENT}\\))`;
 const CATALOG_BINDINGS = `\\blet (${IDENT})="1042620455",(${IDENT})="4114442250",`;
+const ATOM_CATALOG_BINDINGS = `\\blet (${IDENT})="1042620455",(${IDENT})=(?=${CALL}\\(${MEMBER},\\(\\{get:${IDENT}\\}\\)=>\\{)`;
 const NAV_MARKER = "!0/*fp-nav*/";
 const REMOTE_MARKER = "!0/*fp-rc*/";
+const OUTBOUND_TAB_MARKER = "!0/*tab*/";
+const LOCAL_TAB_MARKER = "!1/*fp-local*/";
 
 function fail(message) {
   throw new Error(message);
@@ -90,6 +93,63 @@ function catalogSettingsExport(source) {
   const exported = [...owner.matchAll(new RegExp(
     `\\.d\\(${IDENT},\\{\\},\\{${IDENT}:function\\(\\)\\{return${CALL}\\(${IDENT}\\)\\},(${IDENT}):"782640499",`, "g"))];
   if (exported.length === 1) return [match[1], exported[0][1]];
+}
+
+function atomCatalogOwner(source) {
+  const factory = new RegExp(
+    `[,{](${IDENT})(?::\\(function)?\\(${IDENT},${IDENT},${IDENT}\\)\\{var [^;{}]+;${ATOM_CATALOG_BINDINGS}`, "g");
+  const matches = [...source.matchAll(factory)];
+  if (matches.length !== 1) fail("expected one remote catalog atom module");
+  const [declaration, id, remote, state] = matches[0];
+  const start = matches[0].index + declaration.length;
+  const end = source.indexOf("enabledRemoteHostIdSet:", start);
+  if (end < 0 || end - start > 2000) fail("remote catalog atom contract changed");
+  const owner = source.slice(start, end);
+  const exports = new RegExp(
+    `\\.d\\(${IDENT},\\{\\},\\{${IDENT}:function\\(\\)\\{return${CALL}\\(${IDENT}\\)\\},(${IDENT}):"782640499",` +
+    `${IDENT}:${IDENT},(${IDENT}):${escapeRegex(state)},(${IDENT}):${escapeRegex(remote)},(${IDENT}):function\\(\\)\\{return`, "g");
+  const exported = [...owner.matchAll(exports)];
+  if (exported.length !== 1) fail("remote catalog atom exports changed");
+  const [, hiddenTab, catalogState, rollout, hook] = exported[0];
+  return { start, end, owner, remote, hook, settingsExport: [id, hiddenTab, catalogState, rollout] };
+}
+
+function patchAtomCatalog(source) {
+  const { start, end, owner, remote, hook } = atomCatalogOwner(source);
+  const navigation = scopedGate(owner, `isPending:${IDENT}\\}=${IDENT}\\(${MEMBER},${IDENT}\\),${IDENT}=`,
+    `${IDENT}\\(${MEMBER},"4114442250"\\)`,
+    `;return!function\\(${IDENT},${IDENT}\\)\\{if\\(!0===${IDENT}\\?\\.\\["features\\.remote_connections"\\]\\)return!0;`,
+    NAV_MARKER, 1, "remote catalog atom navigation gate");
+  const patched = scopedGate(navigation, `,${escapeRegex(hook)}:function\\(\\)\\{return`,
+    `${CALL}\\(${escapeRegex(remote)}\\)`, `\\},${IDENT}:function\\(\\)\\{`,
+    REMOTE_MARKER, 1, "remote catalog atom rollout hook");
+  return source.slice(0, start) + patched + source.slice(end);
+}
+
+function patchCatalogTabs(source, settingsExport) {
+  const [id, hiddenTab, state, rollout] = settingsExport.map(escapeRegex);
+  const imports = [...source.matchAll(new RegExp(`(${IDENT})=${IDENT}\\("${id}"\\)`, "g"))];
+  const matches = imports.flatMap(([, imported]) => {
+    const alias = escapeRegex(imported);
+    const pattern = new RegExp(
+      `(?<enabled>${IDENT})="enabled"===(?<get>${IDENT})\\(${alias}\\.${state}\\),(?<visible>${IDENT})=\\k<enabled>&&${CALL}\\(\\{` +
+      `remoteControlConnectionsState:\\k<get>\\(${MEMBER}\\),slingshotEnabled:(?<rollout>\\k<get>\\(${MEMBER},${alias}\\.${rollout}\\)|${escapeRegex(REMOTE_MARKER)} *)\\}\\),` +
+      `(?<flags>${IDENT})="page"===${IDENT}\\?${MEMBER}:${MEMBER},(?<tabs>${IDENT})=\\[\\];return ` +
+      `(?<local>\\k<visible>&&\\k<tabs>\\.push\\("control-this-mac"\\)|${escapeRegex(LOCAL_TAB_MARKER)} *),` +
+      `\\(\\k<visible>\\|\\|0\\)&&(?<hidden>!\\k<get>\\(\\k<flags>,${alias}\\.${hiddenTab}\\)|${escapeRegex(OUTBOUND_TAB_MARKER)} *)` +
+      `&&\\k<tabs>\\.push\\("access-other-devices"\\),\\k<enabled>&&`, "g");
+    return [...source.matchAll(pattern)];
+  });
+  if (matches.length !== 1) fail("remote catalog tab contract changed");
+  const [before] = matches[0];
+  const { rollout: rolloutGate, local, hidden } = matches[0].groups;
+  // The tabs share the visibility check. Keep its backend state in the
+  // outbound path and suppress the unsupported local-host tab.
+  const patched = before
+    .replace(`slingshotEnabled:${rolloutGate}`, `slingshotEnabled:${padded(rolloutGate, REMOTE_MARKER)}`)
+    .replace(`return ${local},`, `return ${padded(local, LOCAL_TAB_MARKER)},`)
+    .replace(`&&${hidden}&&`, `&&${padded(hidden, OUTBOUND_TAB_MARKER)}&&`);
+  return source.replace(before, () => patched);
 }
 
 function settingsGateOwners(source, sharedSettings, settingsExport) {
@@ -183,6 +243,8 @@ function patchSource(kind, source, { splitVisibility, splitBridge, settingsExpor
     return gate(source, "1042620455", REMOTE_MARKER, 1);
   }
   if (kind === "sharedCatalog") return patchSharedCatalog(source);
+  if (kind === "atomCatalog") return patchAtomCatalog(source);
+  if (kind === "catalogTabs") return patchCatalogTabs(source, settingsExport);
   if (kind === "catalogState") return patchCatalogState(source);
   if (kind === "bridge") {
     // 26.1021 moved the bridge into app-runtime and replaced its IPC call
@@ -283,14 +345,18 @@ function hash(bytes) {
 }
 
 function rspackTargets(files) {
-  const owners = { catalog: [], sharedCatalog: [], bridge: [], settings: [], sharedSettings: [], visibility: [] };
+  const owners = { catalog: [], sharedCatalog: [], atomCatalog: [], bridge: [], settings: [], sharedSettings: [], visibility: [] };
   const sharedCatalog = new RegExp(CATALOG_BINDINGS);
+  const atomCatalog = new RegExp(ATOM_CATALOG_BINDINGS);
   const catalogExports = [];
   for (const file of files.filter(file => /^webview\/assets\/async\/\d+\.[a-f\d]+\.js$/.test(file.path))) {
     const source = readEntry(file).original.toString("utf8");
     if (sharedCatalog.test(source)) {
       owners.sharedCatalog.push(file);
       catalogExports.push(catalogSettingsExport(source));
+    } else if (atomCatalog.test(source)) {
+      owners.atomCatalog.push(file);
+      catalogExports.push(atomCatalogOwner(source).settingsExport);
     } else if (source.includes('"4114442250"') || source.includes(NAV_MARKER)) {
       owners.catalog.push(file);
     }
@@ -300,7 +366,10 @@ function rspackTargets(files) {
     if (/function [A-Za-z_$][\w$]*\(\{remoteControlConnectionsState:/.test(source)) owners.visibility.push(file);
   }
   const splitCatalog = owners.sharedCatalog.length > 0;
-  const required = ["catalog", "bridge", splitCatalog ? "sharedSettings" : "settings"];
+  const catalogUsesAtom = owners.atomCatalog.length > 0;
+  if (catalogUsesAtom && (splitCatalog || owners.catalog.length)) fail("ambiguous remote catalog layout");
+  const settingsOwner = splitCatalog || catalogUsesAtom ? "sharedSettings" : "settings";
+  const required = [catalogUsesAtom ? "atomCatalog" : "catalog", "bridge", settingsOwner];
   for (const kind of required) {
     if (owners[kind].length !== 1) fail(`expected one rspack ${kind} bundle, found ${owners[kind].length}`);
   }
@@ -312,8 +381,9 @@ function rspackTargets(files) {
   const roles = [
     [splitCatalog ? "catalogState" : "catalog", owners.catalog],
     ["sharedCatalog", owners.sharedCatalog],
+    ["atomCatalog", owners.atomCatalog],
     ["bridge", owners.bridge],
-    [splitCatalog ? "sharedSettings" : "settings", splitCatalog ? owners.sharedSettings : owners.settings],
+    [catalogUsesAtom ? "catalogTabs" : settingsOwner, owners[settingsOwner]],
     ["visibility", owners.visibility],
   ];
   if (!splitCatalog) {
