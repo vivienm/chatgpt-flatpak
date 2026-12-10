@@ -647,6 +647,90 @@ test("rspack patches the retry bridge and resolves the settings gate from the sh
   }
 });
 
+const atomCatalogSource = 'const modules={catalog:(function(e,t,n){var dep=n("dep");' +
+  'let remote="1042620455",state=(0,store.atom)(scope,({get:g})=>{' +
+  'let host=g(config.host),{data:data,isPending:pending}=g(config.query,host),nav=g(flags.nav,"4114442250");' +
+  'return!function(c,enabled){if(!0===c?.["features.remote_connections"])return!0;return enabled}' +
+  '(data?.config,nav)?pending?"loading":"disabled":"enabled"}),ready=(0,store.atom)(scope,({get:g})=>"enabled"===g(state));' +
+  'n.d(t,{},{settings:function(){return(0,store.read)(ready)},hidden:"782640499",ready:ready,' +
+  'state:state,rollout:remote,hook:function(){return(0,gate.check)(remote)},hosts:function(){return{enabledRemoteHostIdSet:new Set()}}})})};';
+const catalogTabsSource = 'const component={RemoteConnectionsSettings:()=>tabs()};const catalog=load("catalog");' +
+  'function unrelated(get){return get(flags.page,catalog.rollout)}' +
+  'function tabs(page,get){let enabled="enabled"===get(catalog.state),' +
+  'allowed=enabled&&visible({remoteControlConnectionsState:get(backend.state),slingshotEnabled:get(flags.page,catalog.rollout)}),' +
+  'flag="page"===page?flags.page:flags.search,list=[];return allowed&&list.push("control-this-mac"),' +
+  '(allowed||0)&&!get(flag,catalog.hidden)&&list.push("access-other-devices"),enabled&&list.push("ssh"),list}';
+const atomCatalogFixture = {
+  ...asyncSources,
+  [asyncCatalog]: atomCatalogSource,
+  [asyncBridge]: retryBridge,
+  [asyncSettings]: catalogTabsSource,
+};
+
+test("rspack atom catalog patches the outbound tab while preserving availability, access and SSH", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "remote-atom-catalog-"));
+  const archive = path.join(root, "app.asar");
+  try {
+    makeAsar(archive, atomCatalogFixture);
+    const original = fs.readFileSync(archive);
+    const check = run("--check", archive);
+    assert.equal(check.status, 0, check.stderr);
+    assert.deepEqual(fs.readFileSync(archive), original);
+
+    const result = run(archive);
+    assert.equal(result.status, 0, result.stderr);
+    const after = readAsar(archive);
+    const padded = (before, marker) => marker.padEnd(before.length);
+    const nav = 'g(flags.nav,"4114442250")';
+    const hook = "(0,gate.check)(remote)";
+    assert.equal(after[asyncCatalog].text, atomCatalogSource
+      .replace(nav, padded(nav, "!0/*fp-nav*/"))
+      .replace(hook, padded(hook, "!0/*fp-rc*/")));
+
+    const context = vm.createContext({
+      backend: { state: "backend" },
+      flags: { page: "page", search: "search" },
+      load: () => ({ state: "state", rollout: "rollout", hidden: "hidden" }),
+      get: (name, flag) => ({ state: context.catalogState, backend: context.backendState }[name] ?? flag === "hidden"),
+    });
+    vm.runInContext(after[asyncSettings].text + "\n" + visibilitySource, context);
+    context.catalogState = "enabled";
+    for (const [backendState, expected] of [
+      [{ available: true }, ["access-other-devices", "ssh"]],
+      [{ available: false }, ["ssh"]],
+      [{ available: true, accessRequired: true }, ["ssh"]],
+    ]) {
+      context.backendState = backendState;
+      assert.deepEqual(Array.from(vm.runInContext('tabs("page",get)', context)), expected);
+    }
+    context.catalogState = "loading";
+    assert.deepEqual(Array.from(vm.runInContext('tabs("page",get)', context)), []);
+    assert.equal(vm.runInContext("unrelated(get)", context), false);
+
+    const patched = fs.readFileSync(archive);
+    assert.equal(patched.length, original.length);
+    assert.equal(run("--verify", archive).status, 0);
+    assert.equal(run(archive).status, 0);
+    assert.deepEqual(fs.readFileSync(archive), patched);
+
+    for (const [name, before, changed] of [
+      [asyncCatalog, "isPending:pending", "isLoading:pending"],
+      [asyncCatalog, "rollout:remote", "rollout:changed"],
+      [asyncSettings, "catalog.hidden", "catalog.other"],
+      [asyncSettings, "allowed||0", "enabled||0"],
+    ]) {
+      const source = atomCatalogFixture[name].replace(before, changed);
+      assert.notEqual(source, atomCatalogFixture[name]);
+      makeAsar(archive, { ...atomCatalogFixture, [name]: source });
+      const invalid = fs.readFileSync(archive);
+      assert.notEqual(run(archive).status, 0);
+      assert.deepEqual(fs.readFileSync(archive), invalid);
+    }
+  } finally {
+    fs.rmSync(root, { force: true, recursive: true });
+  }
+});
+
 test("rspack validates and patches main and renderer in separate archives", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "remote-split-asar-"));
   const app = path.join(root, "app.asar");
