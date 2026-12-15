@@ -731,6 +731,54 @@ test("rspack atom catalog patches the outbound tab while preserving availability
   }
 });
 
+test("rspack resolves reordered atom exports and patches short member calls", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "remote-short-calls-"));
+  const archive = path.join(root, "app.asar");
+  const catalog = 'const modules={catalog:(function(e,t,n){var dep=n("dep");' +
+    'let r="1042620455",s=dep.atom(scope,({get:g})=>{' +
+    'let host=g(config.host),{data:data,isPending:pending}=g(config.query,host),nav=g(flags.nav,"4114442250");' +
+    'return!function(c,enabled){if(!0===c?.["features.remote_connections"])return!0;return enabled}' +
+    '(data?.config,nav)?pending?"loading":"disabled":"enabled"}),ready=dep.atom(scope,({get:g})=>"enabled"===g(s));' +
+    'n.d(t,{},{settings:function(){return dep.read(ready)},K:"782640499",hook:function(){return m.Z(r)},' +
+    'b:ready,g:s,i:r,hosts:function(){return{enabledRemoteHostIdSet:new Set()}}})})};';
+  const settings = 'const component={RemoteConnectionsSettings:()=>tabs()};const u=load("catalog");' +
+    'function unrelated(g){return g(f.p,u.i)}' +
+    'function tabs(page,g){let en="enabled"===g(u.g),ok=en&&m.Z({remoteControlConnectionsState:g(b.s),' +
+    'slingshotEnabled:g(f.p,u.i)}),o="page"===page?f.p:f.s,a=[];return ok&&a.push("control-this-mac"),' +
+    '(ok||0)&&!g(o,u.K)&&a.push("access-other-devices"),en&&a.push("ssh"),a}';
+  const sources = { ...atomCatalogFixture, [asyncCatalog]: catalog, [asyncSettings]: settings };
+  try {
+    makeAsar(archive, sources);
+    const original = fs.readFileSync(archive);
+    const result = run(archive);
+    assert.equal(result.status, 0, result.stderr);
+    const after = readAsar(archive);
+    const nav = 'g(flags.nav,"4114442250")';
+    const tabsRollout = "g(f.p,u.i)";
+    const localTab = 'ok&&a.push("control-this-mac")';
+    assert.equal(after[asyncCatalog].text, catalog
+      .replace(nav, "!0/*fp-nav*/".padEnd(nav.length))
+      .replace("return m.Z(r)", "return!0/*r*/"));
+    assert.equal(after[asyncSettings].text, settings
+      .replace(`slingshotEnabled:${tabsRollout}`, `slingshotEnabled:${"!0/*r*/".padEnd(tabsRollout.length)}`)
+      .replace(localTab, "!1/*fp-local*/".padEnd(localTab.length))
+      .replace("!g(o,u.K)", "!0/*tab*/"));
+    assert.equal(after[asyncVisibility].text, sources[asyncVisibility]);
+    const patched = fs.readFileSync(archive);
+    assert.equal(patched.length, original.length);
+    assert.equal(run("--verify", archive).status, 0);
+    assert.equal(run(archive).status, 0);
+    assert.deepEqual(fs.readFileSync(archive), patched);
+
+    makeAsar(archive, { ...sources, [asyncCatalog]: catalog.replace("return m.Z(r)", "return m.Z(s)") });
+    const drifted = fs.readFileSync(archive);
+    assert.match(run(archive).stderr, /remote catalog atom rollout hook/);
+    assert.deepEqual(fs.readFileSync(archive), drifted);
+  } finally {
+    fs.rmSync(root, { force: true, recursive: true });
+  }
+});
+
 test("rspack validates and patches main and renderer in separate archives", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "remote-split-asar-"));
   const app = path.join(root, "app.asar");
