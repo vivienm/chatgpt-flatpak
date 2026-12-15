@@ -13,10 +13,12 @@ const path = require("node:path");
 const IDENT = "[A-Za-z_$][\\w$]*";
 const MEMBER = `${IDENT}(?:\\.${IDENT})?`;
 const CALL = `(?:${IDENT}|\\(0,${IDENT}\\.${IDENT}\\))`;
+const ATOM_CALL = `(?:${MEMBER}|\\(0,${IDENT}\\.${IDENT}\\))`;
 const CATALOG_BINDINGS = `\\blet (${IDENT})="1042620455",(${IDENT})="4114442250",`;
-const ATOM_CATALOG_BINDINGS = `\\blet (${IDENT})="1042620455",(${IDENT})=(?=${CALL}\\(${MEMBER},\\(\\{get:${IDENT}\\}\\)=>\\{)`;
+const ATOM_CATALOG_BINDINGS = `\\blet (${IDENT})="1042620455",(${IDENT})=(?=${ATOM_CALL}\\(${MEMBER},\\(\\{get:${IDENT}\\}\\)=>\\{)`;
 const NAV_MARKER = "!0/*fp-nav*/";
 const REMOTE_MARKER = "!0/*fp-rc*/";
+const SHORT_REMOTE_MARKER = "!0/*r*/";
 const OUTBOUND_TAB_MARKER = "!0/*tab*/";
 const LOCAL_TAB_MARKER = "!1/*fp-local*/";
 
@@ -105,24 +107,31 @@ function atomCatalogOwner(source) {
   const end = source.indexOf("enabledRemoteHostIdSet:", start);
   if (end < 0 || end - start > 2000) fail("remote catalog atom contract changed");
   const owner = source.slice(start, end);
-  const exports = new RegExp(
-    `\\.d\\(${IDENT},\\{\\},\\{${IDENT}:function\\(\\)\\{return${CALL}\\(${IDENT}\\)\\},(${IDENT}):"782640499",` +
-    `${IDENT}:${IDENT},(${IDENT}):${escapeRegex(state)},(${IDENT}):${escapeRegex(remote)},(${IDENT}):function\\(\\)\\{return`, "g");
-  const exported = [...owner.matchAll(exports)];
+  const prefix = `\\.d\\(${IDENT},\\{\\},\\{${IDENT}:function\\(\\)\\{return ?${ATOM_CALL}\\(${IDENT}\\)\\},(?<hiddenTab>${IDENT}):"782640499",`;
+  const bindings = `${IDENT}:${IDENT},(?<catalogState>${IDENT}):${escapeRegex(state)},(?<rollout>${IDENT}):${escapeRegex(remote)},`;
+  const rolloutHook = `(?<hook>${IDENT}):function\\(\\)\\{return`;
+  // 26.1212 exports the rollout hook before the state bindings and uses
+  // short member calls. Its hook needs a shorter marker to fit in place.
+  const layouts = [
+    [`${prefix}${bindings}${rolloutHook}`, REMOTE_MARKER],
+    [`${prefix}${rolloutHook}[^{}]*\\},${bindings}`, SHORT_REMOTE_MARKER],
+  ];
+  const exported = layouts.flatMap(([pattern, marker]) =>
+    [...owner.matchAll(new RegExp(pattern, "g"))].map(match => ({ ...match.groups, marker })));
   if (exported.length !== 1) fail("remote catalog atom exports changed");
-  const [, hiddenTab, catalogState, rollout, hook] = exported[0];
-  return { start, end, owner, remote, hook, settingsExport: [id, hiddenTab, catalogState, rollout] };
+  const { hiddenTab, catalogState, rollout, hook, marker } = exported[0];
+  return { start, end, owner, remote, hook, marker, settingsExport: [id, hiddenTab, catalogState, rollout] };
 }
 
 function patchAtomCatalog(source) {
-  const { start, end, owner, remote, hook } = atomCatalogOwner(source);
+  const { start, end, owner, remote, hook, marker } = atomCatalogOwner(source);
   const navigation = scopedGate(owner, `isPending:${IDENT}\\}=${IDENT}\\(${MEMBER},${IDENT}\\),${IDENT}=`,
     `${IDENT}\\(${MEMBER},"4114442250"\\)`,
     `;return!function\\(${IDENT},${IDENT}\\)\\{if\\(!0===${IDENT}\\?\\.\\["features\\.remote_connections"\\]\\)return!0;`,
     NAV_MARKER, 1, "remote catalog atom navigation gate");
   const patched = scopedGate(navigation, `,${escapeRegex(hook)}:function\\(\\)\\{return`,
-    `${CALL}\\(${escapeRegex(remote)}\\)`, `\\},${IDENT}:function\\(\\)\\{`,
-    REMOTE_MARKER, 1, "remote catalog atom rollout hook");
+    ` ?${ATOM_CALL}\\(${escapeRegex(remote)}\\)`, `\\},${IDENT}:`,
+    marker, 1, "remote catalog atom rollout hook");
   return source.slice(0, start) + patched + source.slice(end);
 }
 
@@ -132,8 +141,8 @@ function patchCatalogTabs(source, settingsExport) {
   const matches = imports.flatMap(([, imported]) => {
     const alias = escapeRegex(imported);
     const pattern = new RegExp(
-      `(?<enabled>${IDENT})="enabled"===(?<get>${IDENT})\\(${alias}\\.${state}\\),(?<visible>${IDENT})=\\k<enabled>&&${CALL}\\(\\{` +
-      `remoteControlConnectionsState:\\k<get>\\(${MEMBER}\\),slingshotEnabled:(?<rollout>\\k<get>\\(${MEMBER},${alias}\\.${rollout}\\)|${escapeRegex(REMOTE_MARKER)} *)\\}\\),` +
+      `(?<enabled>${IDENT})="enabled"===(?<get>${IDENT})\\(${alias}\\.${state}\\),(?<visible>${IDENT})=\\k<enabled>&&${ATOM_CALL}\\(\\{` +
+      `remoteControlConnectionsState:\\k<get>\\(${MEMBER}\\),slingshotEnabled:(?<rollout>\\k<get>\\(${MEMBER},${alias}\\.${rollout}\\)|${escapeRegex(REMOTE_MARKER)} *|${escapeRegex(SHORT_REMOTE_MARKER)} *)\\}\\),` +
       `(?<flags>${IDENT})="page"===${IDENT}\\?${MEMBER}:${MEMBER},(?<tabs>${IDENT})=\\[\\];return ` +
       `(?<local>\\k<visible>&&\\k<tabs>\\.push\\("control-this-mac"\\)|${escapeRegex(LOCAL_TAB_MARKER)} *),` +
       `\\(\\k<visible>\\|\\|0\\)&&(?<hidden>!\\k<get>\\(\\k<flags>,${alias}\\.${hiddenTab}\\)|${escapeRegex(OUTBOUND_TAB_MARKER)} *)` +
@@ -143,10 +152,11 @@ function patchCatalogTabs(source, settingsExport) {
   if (matches.length !== 1) fail("remote catalog tab contract changed");
   const [before] = matches[0];
   const { rollout: rolloutGate, local, hidden } = matches[0].groups;
+  const rolloutMarker = rolloutGate.length < REMOTE_MARKER.length ? SHORT_REMOTE_MARKER : REMOTE_MARKER;
   // The tabs share the visibility check. Keep its backend state in the
   // outbound path and suppress the unsupported local-host tab.
   const patched = before
-    .replace(`slingshotEnabled:${rolloutGate}`, `slingshotEnabled:${padded(rolloutGate, REMOTE_MARKER)}`)
+    .replace(`slingshotEnabled:${rolloutGate}`, `slingshotEnabled:${padded(rolloutGate, rolloutMarker)}`)
     .replace(`return ${local},`, `return ${padded(local, LOCAL_TAB_MARKER)},`)
     .replace(`&&${hidden}&&`, `&&${padded(hidden, OUTBOUND_TAB_MARKER)}&&`);
   return source.replace(before, () => patched);
