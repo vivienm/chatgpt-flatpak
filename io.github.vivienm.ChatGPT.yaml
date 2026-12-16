@@ -95,9 +95,9 @@ modules:
         filename: chatgpt.deb
         only-arches:
           - x86_64
-        url: https://persistent.oaistatic.com/codex-app-prod/linux/deb/pool/main/c/chatgpt/chatgpt_26.1212.21740_amd64.deb
-        sha256: 78fa7901beb7679679f8554b90c23571d3a149928a76bdd47cf3969330c71997
-        size: 533806770
+        url: https://persistent.oaistatic.com/codex-app-prod/linux/deb/pool/main/c/chatgpt/chatgpt_26.1212.41730_amd64.deb
+        sha256: 417c8c73ed2f2e462c9969d7dceb11491944598212ab4fb02e05bbf0b9a26630
+        size: 534524322
         x-checker-data:
           type: debian-repo
           package-name: chatgpt
@@ -110,9 +110,9 @@ modules:
         filename: chatgpt.deb
         only-arches:
           - aarch64
-        url: https://persistent.oaistatic.com/codex-app-prod/linux/deb/pool/main/c/chatgpt/chatgpt_26.1212.21740_arm64.deb
-        sha256: e627df8664fe91fad2fc6f2cac81f5f9043c8905b4d1e8316ed81c857a5d5564
-        size: 517720086
+        url: https://persistent.oaistatic.com/codex-app-prod/linux/deb/pool/main/c/chatgpt/chatgpt_26.1212.41730_arm64.deb
+        sha256: 23723f879a7646e9fd2729fd54ad5fe382f60d1d24e24c2ac5d2477609da48f5
+        size: 518125030
         x-checker-data:
           type: debian-repo
           package-name: chatgpt
