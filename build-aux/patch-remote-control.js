@@ -35,6 +35,10 @@ function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function rspackFactory(id = IDENT) {
+  return `[,{](${id})(?::\\(function)?\\(${IDENT},${IDENT},(${IDENT})\\)\\{`;
+}
+
 function gate(source, id, marker, count) {
   const pattern = new RegExp(`${CALL}\\((?:${MEMBER},)?([\`\"])${id}\\1\\)`, "g");
   const matches = [...source.matchAll(pattern)];
@@ -99,10 +103,10 @@ function catalogSettingsExport(source) {
 
 function atomCatalogOwner(source) {
   const factory = new RegExp(
-    `[,{](${IDENT})(?::\\(function)?\\(${IDENT},${IDENT},${IDENT}\\)\\{var [^;{}]+;${ATOM_CATALOG_BINDINGS}`, "g");
+    `${rspackFactory()}var [^;{}]+;(?:\\2\\("${IDENT}"\\);var [^;{}]+;)?${ATOM_CATALOG_BINDINGS}`, "g");
   const matches = [...source.matchAll(factory)];
   if (matches.length !== 1) fail("expected one remote catalog atom module");
-  const [declaration, id, remote, state] = matches[0];
+  const [declaration, id, , remote, state] = matches[0];
   const start = matches[0].index + declaration.length;
   const end = source.indexOf("enabledRemoteHostIdSet:", start);
   if (end < 0 || end - start > 2000) fail("remote catalog atom contract changed");
@@ -125,9 +129,15 @@ function atomCatalogOwner(source) {
 
 function patchAtomCatalog(source) {
   const { start, end, owner, remote, hook, marker } = atomCatalogOwner(source);
-  const navigation = scopedGate(owner, `isPending:${IDENT}\\}=${IDENT}\\(${MEMBER},${IDENT}\\),${IDENT}=`,
+  const config = `\\)\\{if\\(!0===\\k<config>\\?\\.\\["features\\.remote_connections"\\]\\)return!0;`;
+  // 26.1215 also reads the nested config. Keep both reads and the loading
+  // fallback intact by changing only the navigation gate passed to it.
+  const nested = `let (?<features>${IDENT})=\\k<config>\\?\\.features;return null==\\k<features>\\|\\|` +
+    `"object"!=typeof \\k<features>\\|\\|Array\\.isArray\\(\\k<features>\\)\\?\\k<enabled>:` +
+    `Object\\.getOwnPropertyDescriptor\\(\\k<features>,"remote_connections"\\)\\?\\.value===!0\\|\\|\\k<enabled>`;
+  const navigation = scopedGate(owner, `isPending:${IDENT}\\}=${IDENT}\\(${MEMBER},(?:${IDENT}|"local")\\),${IDENT}=`,
     `${IDENT}\\(${MEMBER},"4114442250"\\)`,
-    `;return!function\\(${IDENT},${IDENT}\\)\\{if\\(!0===${IDENT}\\?\\.\\["features\\.remote_connections"\\]\\)return!0;`,
+    `;return!function\\((?<config>${IDENT}),(?<enabled>${IDENT})${config}(?:return \\k<enabled>|${nested})\\}`,
     NAV_MARKER, 1, "remote catalog atom navigation gate");
   const patched = scopedGate(navigation, `,${escapeRegex(hook)}:function\\(\\)\\{return`,
     ` ?${ATOM_CALL}\\(${escapeRegex(remote)}\\)`, `\\},${IDENT}:`,
@@ -135,13 +145,13 @@ function patchAtomCatalog(source) {
   return source.slice(0, start) + patched + source.slice(end);
 }
 
-function patchCatalogTabs(source, settingsExport) {
+function catalogTabsMatch(source, settingsExport) {
   const [id, hiddenTab, state, rollout] = settingsExport.map(escapeRegex);
   const imports = [...source.matchAll(new RegExp(`(${IDENT})=${IDENT}\\("${id}"\\)`, "g"))];
   const matches = imports.flatMap(([, imported]) => {
     const alias = escapeRegex(imported);
     const pattern = new RegExp(
-      `(?<enabled>${IDENT})="enabled"===(?<get>${IDENT})\\(${alias}\\.${state}\\),(?<visible>${IDENT})=\\k<enabled>&&${ATOM_CALL}\\(\\{` +
+      `(?<enabled>${IDENT})="enabled"===(?<get>${IDENT})\\((?<catalog>${alias})\\.${state}\\),(?<visible>${IDENT})=\\k<enabled>&&${ATOM_CALL}\\(\\{` +
       `remoteControlConnectionsState:\\k<get>\\(${MEMBER}\\),slingshotEnabled:(?<rollout>\\k<get>\\(${MEMBER},${alias}\\.${rollout}\\)|${escapeRegex(REMOTE_MARKER)} *|${escapeRegex(SHORT_REMOTE_MARKER)} *)\\}\\),` +
       `(?<flags>${IDENT})="page"===${IDENT}\\?${MEMBER}:${MEMBER},(?<tabs>${IDENT})=\\[\\];return ` +
       `(?<local>\\k<visible>&&\\k<tabs>\\.push\\("control-this-mac"\\)|${escapeRegex(LOCAL_TAB_MARKER)} *),` +
@@ -150,8 +160,36 @@ function patchCatalogTabs(source, settingsExport) {
     return [...source.matchAll(pattern)];
   });
   if (matches.length !== 1) fail("remote catalog tab contract changed");
-  const [before] = matches[0];
-  const { rollout: rolloutGate, local, hidden } = matches[0].groups;
+  return matches[0];
+}
+
+function catalogTabsModule(source, settingsExport) {
+  const match = catalogTabsMatch(source, settingsExport);
+  const factory = [...source.matchAll(new RegExp(rspackFactory(), "g"))]
+    .findLast(candidate => candidate.index < match.index);
+  if (!factory) return;
+  const [declaration, id, load] = factory;
+  const start = factory.index + declaration.length;
+  const prelude = source.slice(start, match.index).match(/^var [^;{}]+;/)?.[0];
+  const imported = new RegExp(`\\b${escapeRegex(match.groups.catalog)}=${escapeRegex(load)}\\("${escapeRegex(settingsExport[0])}"\\)`);
+  if (!prelude || !imported.test(prelude)) fail("remote catalog tab module import changed");
+  return id;
+}
+
+function patchCatalogTabs(source, settingsExport, tabsModule) {
+  let start = 0;
+  let end = source.length;
+  if (tabsModule) {
+    const factories = [...source.matchAll(new RegExp(rspackFactory(), "g"))];
+    const owners = factories.filter(factory => factory[1] === tabsModule);
+    if (owners.length !== 1) fail("expected one remote catalog tab module per bundle");
+    start = owners[0].index;
+    end = factories[factories.indexOf(owners[0]) + 1]?.index ?? end;
+  }
+  const owner = source.slice(start, end);
+  const match = catalogTabsMatch(owner, settingsExport);
+  const [before] = match;
+  const { rollout: rolloutGate, local, hidden } = match.groups;
   const rolloutMarker = rolloutGate.length < REMOTE_MARKER.length ? SHORT_REMOTE_MARKER : REMOTE_MARKER;
   // The tabs share the visibility check. Keep its backend state in the
   // outbound path and suppress the unsupported local-host tab.
@@ -159,7 +197,8 @@ function patchCatalogTabs(source, settingsExport) {
     .replace(`slingshotEnabled:${rolloutGate}`, `slingshotEnabled:${padded(rolloutGate, rolloutMarker)}`)
     .replace(`return ${local},`, `return ${padded(local, LOCAL_TAB_MARKER)},`)
     .replace(`&&${hidden}&&`, `&&${padded(hidden, OUTBOUND_TAB_MARKER)}&&`);
-  return source.replace(before, () => patched);
+  const position = start + match.index;
+  return source.slice(0, position) + patched + source.slice(position + before.length);
 }
 
 function settingsGateOwners(source, sharedSettings, settingsExport) {
@@ -202,7 +241,7 @@ function validateVisibility(source) {
   }
 }
 
-function patchSource(kind, source, { splitVisibility, splitBridge, settingsExport }) {
+function patchSource(kind, source, { splitVisibility, splitBridge, settingsExport, tabsModule }) {
   if (kind === "main") {
     // Keep the wrapper's signedPayloadBase64 and canonical payload validation.
     if (!source.includes("Remote control device keys require resourcesPath") &&
@@ -254,7 +293,7 @@ function patchSource(kind, source, { splitVisibility, splitBridge, settingsExpor
   }
   if (kind === "sharedCatalog") return patchSharedCatalog(source);
   if (kind === "atomCatalog") return patchAtomCatalog(source);
-  if (kind === "catalogTabs") return patchCatalogTabs(source, settingsExport);
+  if (kind === "catalogTabs") return patchCatalogTabs(source, settingsExport, tabsModule);
   if (kind === "catalogState") return patchCatalogState(source);
   if (kind === "bridge") {
     // 26.1021 moved the bridge into app-runtime and replaced its IPC call
@@ -359,7 +398,8 @@ function rspackTargets(files) {
   const sharedCatalog = new RegExp(CATALOG_BINDINGS);
   const atomCatalog = new RegExp(ATOM_CATALOG_BINDINGS);
   const catalogExports = [];
-  for (const file of files.filter(file => /^webview\/assets\/async\/\d+\.[a-f\d]+\.js$/.test(file.path))) {
+  const chunks = files.filter(file => /^webview\/assets\/async\/\d+\.[a-f\d]+\.js$/.test(file.path));
+  for (const file of chunks) {
     const source = readEntry(file).original.toString("utf8");
     if (sharedCatalog.test(source)) {
       owners.sharedCatalog.push(file);
@@ -388,21 +428,34 @@ function rspackTargets(files) {
   if (settingsExport && catalogExports.some(entry => entry?.join(".") !== settingsExport.join("."))) {
     fail("shared catalog settings exports disagree");
   }
+  let settingsFiles = owners[settingsOwner];
+  let tabsModule;
+  if (catalogUsesAtom) {
+    tabsModule = catalogTabsModule(readEntry(settingsFiles[0]).original.toString("utf8"), settingsExport);
+    // Rspack can emit copies of the settings tab module in different chunks.
+    // Resolve them by factory ID, so a drifted copy still gets validated.
+    if (tabsModule) {
+      const factory = new RegExp(rspackFactory(escapeRegex(tabsModule)));
+      settingsFiles = chunks.filter(file => factory.test(readEntry(file).original.toString("utf8")));
+    }
+  }
   const roles = [
     [splitCatalog ? "catalogState" : "catalog", owners.catalog],
     ["sharedCatalog", owners.sharedCatalog],
     ["atomCatalog", owners.atomCatalog],
     ["bridge", owners.bridge],
-    [catalogUsesAtom ? "catalogTabs" : settingsOwner, owners[settingsOwner]],
+    [catalogUsesAtom ? "catalogTabs" : settingsOwner, settingsFiles],
     ["visibility", owners.visibility],
   ];
   if (!splitCatalog) {
-    const paths = roles.flatMap(([, files]) => files.map(file => file.path));
+    const paths = roles.flatMap(([kind, files]) => files
+      .filter(file => !(catalogUsesAtom && kind === "visibility" && settingsFiles.includes(file)))
+      .map(file => file.path));
     if (new Set(paths).size !== paths.length) fail("overlapping rspack remote-control owners");
   }
   const targets = roles.flatMap(([kind, matches]) =>
     matches.map(file => [kind, { test: path => path === file.path }]));
-  return { targets, settingsExport };
+  return { targets, settingsExport, tabsModule };
 }
 
 function run() {
@@ -430,10 +483,10 @@ function run() {
     ];
     const rspack = !files.some(file => targets[1][1].test(file.path)) &&
       files.some(file => /^webview\/assets\/async\/\d+\.[a-f\d]+\.js$/.test(file.path));
-    let splitVisibility, splitBridge, settingsExport;
+    let splitVisibility, splitBridge, settingsExport, tabsModule;
     if (rspack) {
-      const { targets: rendererTargets, settingsExport: exported } = rspackTargets(files);
-      settingsExport = exported;
+      let rendererTargets;
+      ({ targets: rendererTargets, settingsExport, tabsModule } = rspackTargets(files));
       targets.splice(1, 2, ...rendererTargets);
     } else {
       const visibilityPattern = /^webview\/assets\/remote-control-connections-visibility-[^/]+\.js$/;
@@ -467,7 +520,7 @@ function run() {
       const { entry, path, archive } = file;
       const { original, position } = readEntry(file);
       let source = original.toString("utf8");
-      for (const kind of kinds) source = patchSource(kind, source, { splitVisibility, splitBridge, settingsExport });
+      for (const kind of kinds) source = patchSource(kind, source, { splitVisibility, splitBridge, settingsExport, tabsModule });
       const contents = Buffer.from(source);
       if (contents.length !== original.length) fail(`rewrite changed size: ${path}`);
       const integrity = entry.integrity;
