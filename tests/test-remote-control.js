@@ -779,6 +779,93 @@ test("rspack resolves reordered atom exports and patches short member calls", ()
   }
 });
 
+test("rspack patches both tab modules with the nested-config catalog", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "remote-copied-tabs-"));
+  const archive = path.join(root, "app.asar");
+  const tabsCopy = "webview/assets/async/73.abcdef.js";
+  const nestedConfig = 'let features=c?.features;return null==features||"object"!=typeof features||' +
+    'Array.isArray(features)?enabled:Object.getOwnPropertyDescriptor(features,"remote_connections")?.value===!0||enabled';
+  const catalog = atomCatalogSource
+    .replace('var dep=n("dep");', 'var dep=n("dep");n("sideEffect");var flags=n("flags");')
+    .replace("host=g(config.host),", "")
+    .replace("g(config.query,host)", 'g(config.query,"local")')
+    .replace("return enabled}", nestedConfig + "}");
+  const tabsFactory = 'tabsModule(e,t,n){var catalog=n("catalog"),backend=n("backend"),flags=n("flags");' +
+    catalogTabsSource.slice(catalogTabsSource.indexOf("function unrelated"))
+      .replace('enabled&&list.push("ssh"),list}', 'enabled&&(flags.ssh&&list.push("ssh"),flags.wsl&&list.push("wsl")),list}') +
+    'n.d(t,{},{tabs,unrelated})}';
+  const copies = [asyncSettings, tabsCopy];
+  const settings = `const factories={${tabsFactory}};const component={RemoteConnectionsSettings:()=>factories.tabsModule};`;
+  const copy = `const factories={${tabsFactory.replaceAll("list", "items")}};` + visibilitySource;
+  const sources = { ...atomCatalogFixture, [asyncCatalog]: catalog, [asyncSettings]: settings, [tabsCopy]: copy };
+  try {
+    makeAsar(archive, sources);
+    const original = fs.readFileSync(archive);
+    const before = readAsar(archive);
+    const check = run("--check", archive);
+    assert.equal(check.status, 0, check.stderr);
+    assert.notEqual(run("--verify", archive).status, 0);
+    assert.deepEqual(fs.readFileSync(archive), original);
+
+    const result = run(archive);
+    assert.equal(result.status, 0, result.stderr);
+    const after = readAsar(archive);
+    assert.ok(after[asyncCatalog].text.includes(nestedConfig));
+    assert.match(after[asyncCatalog].text, /!0\/\*fp-nav\*\//);
+    assert.ok(after[tabsCopy].text.endsWith(visibilitySource));
+    for (const [name, entry] of Object.entries(before)) {
+      assert.equal(after[name].offset, entry.offset);
+      assert.equal(after[name].size, entry.size);
+    }
+
+    for (const name of copies) {
+      const modules = {
+        catalog: { state: "state", rollout: "rollout", hidden: "hidden" },
+        backend: { state: "backend" },
+        flags: { page: "page", search: "search", ssh: true, wsl: true },
+      };
+      const load = id => modules[id];
+      load.d = (target, _, exports) => Object.assign(target, exports);
+      const context = vm.createContext({ load, exports: {} });
+      vm.runInContext(after[name].text + (name === tabsCopy ? "" : visibilitySource) +
+        '\nfactories.tabsModule({},exports,load);', context);
+      for (const [state, expected] of [
+        [{ available: true }, ["access-other-devices", "ssh", "wsl"]],
+        [{ available: false }, ["ssh", "wsl"]],
+        [{ available: true, accessRequired: true }, ["ssh", "wsl"]],
+      ]) {
+        const get = (name, flag) => ({ state: "enabled", backend: state }[name] ?? flag === "hidden");
+        for (const surface of ["page", "search"]) {
+          assert.deepEqual(Array.from(context.exports.tabs(surface, get)), expected);
+        }
+        assert.equal(context.exports.unrelated(get), false);
+      }
+      assert.deepEqual(Array.from(context.exports.tabs("page", () => "loading")), []);
+    }
+
+    const patched = fs.readFileSync(archive);
+    assert.equal(patched.length, original.length);
+    assert.equal(run("--verify", archive).status, 0);
+    assert.equal(run(archive).status, 0);
+    assert.deepEqual(fs.readFileSync(archive), patched);
+
+    for (const [name, text, error] of [
+      [tabsCopy, copy.replace('push("access-other-devices")', 'push("unknown")'), /remote catalog tab contract/],
+      [tabsCopy, copy + `const duplicate={${tabsFactory}};`, /one remote catalog tab module per bundle/],
+      [asyncCatalog, catalog.replace("Array.isArray(features)", "Array.isArray(c)"), /remote catalog atom navigation gate/],
+    ]) {
+      makeAsar(archive, { ...sources, [name]: text });
+      const broken = fs.readFileSync(archive);
+      const rejected = run(archive);
+      assert.notEqual(rejected.status, 0);
+      assert.match(rejected.stderr, error);
+      assert.deepEqual(fs.readFileSync(archive), broken);
+    }
+  } finally {
+    fs.rmSync(root, { force: true, recursive: true });
+  }
+});
+
 test("rspack validates and patches main and renderer in separate archives", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "remote-split-asar-"));
   const app = path.join(root, "app.asar");
