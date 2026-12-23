@@ -797,7 +797,12 @@ test("rspack patches both tab modules with the nested-config catalog", () => {
   const copies = [asyncSettings, tabsCopy];
   const settings = `const factories={${tabsFactory}};const component={RemoteConnectionsSettings:()=>factories.tabsModule};`;
   const copy = `const factories={${tabsFactory.replaceAll("list", "items")}};` + visibilitySource;
-  const sources = { ...atomCatalogFixture, [asyncCatalog]: catalog, [asyncSettings]: settings, [tabsCopy]: copy };
+  const sources = {
+    ...atomCatalogFixture,
+    [asyncCatalog]: catalog + visibilitySource,
+    [asyncSettings]: settings,
+    [tabsCopy]: copy,
+  };
   try {
     makeAsar(archive, sources);
     const original = fs.readFileSync(archive);
@@ -812,6 +817,7 @@ test("rspack patches both tab modules with the nested-config catalog", () => {
     const after = readAsar(archive);
     assert.ok(after[asyncCatalog].text.includes(nestedConfig));
     assert.match(after[asyncCatalog].text, /!0\/\*fp-nav\*\//);
+    assert.ok(after[asyncCatalog].text.endsWith(visibilitySource));
     assert.ok(after[tabsCopy].text.endsWith(visibilitySource));
     for (const [name, entry] of Object.entries(before)) {
       assert.equal(after[name].offset, entry.offset);
@@ -852,7 +858,8 @@ test("rspack patches both tab modules with the nested-config catalog", () => {
     for (const [name, text, error] of [
       [tabsCopy, copy.replace('push("access-other-devices")', 'push("unknown")'), /remote catalog tab contract/],
       [tabsCopy, copy + `const duplicate={${tabsFactory}};`, /one remote catalog tab module per bundle/],
-      [asyncCatalog, catalog.replace("Array.isArray(features)", "Array.isArray(c)"), /remote catalog atom navigation gate/],
+      [asyncCatalog, sources[asyncCatalog].replace("Array.isArray(features)", "Array.isArray(c)"), /remote catalog atom navigation gate/],
+      [asyncCatalog, sources[asyncCatalog].replace("?.available", "?.unknown"), /remote-control visibility contract changed/],
     ]) {
       makeAsar(archive, { ...sources, [name]: text });
       const broken = fs.readFileSync(archive);

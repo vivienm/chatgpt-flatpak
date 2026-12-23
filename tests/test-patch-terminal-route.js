@@ -163,17 +163,21 @@ try {
   assert.notStrictEqual(result.status, 0);
   assert.match(result.stderr, /review the upstream bundle/);
 
-  // SWC quotes, imported guard and duplicated modules from 26.1029.
+  // SWC quotes, imported guard, and duplicated modules with and without the Owl directive.
   const chunkedPath = path.join(work, "chunked.asar");
   const first = "webview/assets/async/222844.6f36d28554.js";
   const second = "webview/assets/async/317059.094621bd56.js";
   const rspack = Buffer.from(sourceWithPrefix(
     "function route(e){if(e.get(guard.flag))return null;switch(e.value.routeKind){",
   ).toString().replaceAll("`", '"'));
-  const chunks = { [first]: rspack, [second]: Buffer.from(rspack.toString().replace("function route(", "function other(")) };
+  const withOwlDirective = Buffer.from(rspack.toString().replace(
+    "function route(e){", 'function other(e){"use owl ic1:1";',
+  ));
+  const chunks = { [first]: rspack, [second]: withOwlDirective };
   makeAsar(chunkedPath, chunks);
   const original = fs.readFileSync(chunkedPath);
-  assert.strictEqual(run("--check", chunkedPath).status, 0);
+  result = run("--check", chunkedPath);
+  assert.strictEqual(result.status, 0, result.stderr);
   assert.deepStrictEqual(fs.readFileSync(chunkedPath), original);
   result = run(chunkedPath);
   assert.strictEqual(result.status, 0, result.stderr);
