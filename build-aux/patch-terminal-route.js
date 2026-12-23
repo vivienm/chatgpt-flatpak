@@ -25,6 +25,9 @@ const shapes = ["`", '"'].map(quote => {
   return { client, home, tail, patchedPrefix: client + home, patchedTail: tail.replace(client, "") };
 });
 
+// 26.1218 adds an Owl directive before the resolver's existing guard.
+const resolverStart = /function\s+[A-Za-z_$][\w$]*\(([A-Za-z_$][\w$]*)\)\{(?:"use owl ic\d+:\d+";)?(?:if\(\1\.get\([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?\)\)return null;)?switch\(\1\.value\.routeKind\)\{$/;
+
 function die(message) {
   console.error(`patch-terminal-route: ${message}`);
   process.exit(1);
@@ -131,9 +134,7 @@ try {
         if (
           homeIndex === -1 ||
           tailIndex - homeIndex > 700 ||
-          !/function\s+[A-Za-z_$][\w$]*\(([A-Za-z_$][\w$]*)\)\{(?:if\(\1\.get\([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?\)\)return null;)?switch\(\1\.value\.routeKind\)\{$/.test(
-            resolverPrefix,
-          ) ||
+          !resolverStart.test(resolverPrefix) ||
           !resolverBody.includes(".value.clientThreadId") ||
           !resolverBody.includes("conversationId:") ||
           !resolverBody.includes("cwd:") ||

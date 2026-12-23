@@ -448,8 +448,11 @@ function rspackTargets(files) {
     ["visibility", owners.visibility],
   ];
   if (!splitCatalog) {
+    // Atom layouts can bundle the read-only visibility check with the tabs
+    // or the catalog itself (26.1218). Both roles still run on that file.
     const paths = roles.flatMap(([kind, files]) => files
-      .filter(file => !(catalogUsesAtom && kind === "visibility" && settingsFiles.includes(file)))
+      .filter(file => !(catalogUsesAtom && kind === "visibility" &&
+        (settingsFiles.includes(file) || owners.atomCatalog.includes(file))))
       .map(file => file.path));
     if (new Set(paths).size !== paths.length) fail("overlapping rspack remote-control owners");
   }
